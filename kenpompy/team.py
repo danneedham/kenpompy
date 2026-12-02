@@ -6,6 +6,7 @@ pandas dataframes
 import pandas as pd
 import numpy as np
 from io import StringIO
+import json
 
 from setuptools.config.pyprojecttoml import validate
 
@@ -16,6 +17,11 @@ from bs4 import BeautifulSoup
 from codecs import encode, decode
 from typing import Optional
 from .utils import get_html, validate_season
+
+DEPTH_CHART_POSITIONS = ['PG', 'SG', 'SF', 'PF', 'C']
+DEPTH_CHART_PCT_KEYS = ['PctPG', 'PctSG', 'PctSF', 'PctPF', 'PctC']
+# Matches kenpom.com team page buildDepthChart() threshold.
+DEPTH_CHART_MIN_PCT = 4.50
 
 def get_valid_teams(browser: CloudScraper, season: Optional[str]=None):
 	"""
@@ -231,7 +237,16 @@ def clean_player_name(name):
 
 
 def parse_player_info_from_depth_chart(info):
-	tokens = info.split()
+	if info is None or (isinstance(info, float) and np.isnan(info)):
+		return pd.Series({
+			"Number": np.nan,
+			"Name": np.nan,
+			"Height": np.nan,
+			"Weight": np.nan,
+			"ClassYear": np.nan
+		})
+
+	tokens = str(info).split()
 
 	number = np.nan
 	height = np.nan
@@ -267,6 +282,110 @@ def parse_player_info_from_depth_chart(info):
 		"ClassYear": class_year
 	})
 
+
+def _extract_players_json(page_text: str):
+	match = re.search(r'const\s+players\s*=\s*\[', page_text)
+	if not match:
+		return None
+	players, _ = json.JSONDecoder().raw_decode(page_text, match.end() - 1)
+	return players
+
+
+def _jersey_numbers_by_name(teams_page: BeautifulSoup):
+	table = teams_page.find("table", id="player-table")
+	if table is None:
+		return {}
+
+	player_df = pd.read_html(StringIO(str(table)))[0]
+	player_df = player_df.rename(columns={'Unnamed: 0': 'Number', 'Unnamed: 1': 'Name'})
+	if 'Name' not in player_df.columns or 'Number' not in player_df.columns:
+		return {}
+
+	numbers = {}
+	for _, row in player_df.iterrows():
+		name = row.get('Name')
+		if pd.isna(name):
+			continue
+		clean_name = clean_player_name(str(name))
+		number = row.get('Number')
+		if clean_name and not pd.isna(number):
+			try:
+				numbers[clean_name] = int(number)
+			except (TypeError, ValueError):
+				continue
+	return numbers
+
+
+def _parse_legacy_depth_chart_table(depth_chart) -> pd.DataFrame:
+	depth_chart_df = pd.read_html(StringIO(str(depth_chart)))[0]
+	depth_chart_df['depth'] = depth_chart_df.index + 1
+	df_long = depth_chart_df.melt(id_vars='depth', var_name='position', value_name='player_info')
+
+	percentage_rows = df_long[df_long['position'].str.endswith('.1')].copy()
+	percentage_rows['position'] = percentage_rows['position'].str.replace('.1', '', regex=False)
+	percentage_rows['percentage'] = percentage_rows['player_info']
+
+	player_rows = df_long[~df_long['position'].str.endswith('.1')].copy()
+
+	df_long_merged = player_rows.merge(
+		percentage_rows[['depth', 'position', 'percentage']],
+		on=['depth', 'position'],
+		how='left'
+	)
+	df_long_merged = df_long_merged[df_long_merged['player_info'].notna()].copy()
+	return df_long_merged.join(df_long_merged['player_info'].apply(parse_player_info_from_depth_chart))
+
+
+def _parse_js_depth_chart(teams_page: BeautifulSoup, page_text: str) -> pd.DataFrame:
+	players = _extract_players_json(page_text)
+	if not players:
+		raise ValueError('KenPom depth chart players data not found on team page.')
+
+	jersey_by_name = _jersey_numbers_by_name(teams_page)
+	rows = []
+
+	for position, pct_key in zip(DEPTH_CHART_POSITIONS, DEPTH_CHART_PCT_KEYS):
+		position_players = []
+		for player in players:
+			pct = float(player.get(pct_key) or 0)
+			if pct > DEPTH_CHART_MIN_PCT:
+				position_players.append((pct, player))
+		position_players.sort(key=lambda item: item[0], reverse=True)
+
+		for depth, (pct, player) in enumerate(position_players, start=1):
+			name = player.get('Name')
+			height = player.get('Height')
+			weight = player.get('Weight')
+			year = player.get('Year')
+			number = jersey_by_name.get(name, np.nan)
+
+			info_parts = []
+			if not pd.isna(number):
+				info_parts.append(str(int(number)))
+			if name:
+				info_parts.append(str(name))
+			if height:
+				info_parts.append(str(height))
+			if weight is not None and not (isinstance(weight, float) and np.isnan(weight)):
+				info_parts.append(str(int(weight) if isinstance(weight, float) and weight == int(weight) else weight))
+			if year:
+				info_parts.append(str(year))
+
+			rows.append({
+				'depth': depth,
+				'position': position,
+				'player_info': ' '.join(info_parts),
+				'percentage': f'{int(round(pct))}%',
+				'Number': number,
+				'Name': name,
+				'Height': height,
+				'Weight': weight,
+				'ClassYear': str(year).upper() if year else np.nan,
+			})
+
+	return pd.DataFrame(rows)
+
+
 def get_depth_chart(browser: CloudScraper, team: str, season: Optional[int]=None, conference_only: bool=False):
 	url = 'https://kenpom.com/team.php'
 
@@ -283,28 +402,16 @@ def get_depth_chart(browser: CloudScraper, team: str, season: Optional[int]=None
 	url = url + "?team=" + str(team)
 	url = url + "&y=" + str(season)
 
-	teams_page = BeautifulSoup(get_html(browser, url), "html.parser")
+	page_html = get_html(browser, url)
+	page_text = page_html.decode('utf-8', errors='replace') if isinstance(page_html, (bytes, bytearray)) else page_html
+	teams_page = BeautifulSoup(page_text, "html.parser")
+
+	# Older seasons still expose a static dc-table; current pages render via JS.
 	depth_chart = teams_page.find("table", id="dc-table")
-	depth_chart_df = pd.read_html(StringIO(str(depth_chart)))[0]
+	if depth_chart is not None:
+		return _parse_legacy_depth_chart_table(depth_chart)
 
-	depth_chart_df['depth'] = depth_chart_df.index + 1
-	df_long = depth_chart_df.melt(id_vars='depth', var_name='position', value_name='player_info')
-
-	percentage_rows = df_long[df_long['position'].str.endswith('.1')].copy()
-	percentage_rows['position'] = percentage_rows['position'].str.replace('.1', '', regex=False)
-	percentage_rows['percentage'] = percentage_rows['player_info']
-
-	player_rows = df_long[~df_long['position'].str.endswith('.1')].copy()
-
-	df_long_merged = player_rows.merge(
-		percentage_rows[['depth', 'position', 'percentage']],
-		on=['depth', 'position'],
-		how='left'
-	)
-	df_long_merged = df_long_merged[df_long_merged['player_info'].notna().copy()]
-	df_parsed = df_long_merged.join(df_long_merged['player_info'].apply(parse_player_info_from_depth_chart))
-
-	return df_parsed
+	return _parse_js_depth_chart(teams_page, page_text)
 
 
 

@@ -19,7 +19,7 @@ def login(email: str, password: str):
 	"""
 
 	browser = cloudscraper.create_scraper()
-	browser.get('https://kenpom.com/index.php')
+	browser.get('https://kenpom.com/index.php', timeout=(15, 60))
 
 	form_data = {
 		'email': email,
@@ -34,7 +34,7 @@ def login(email: str, password: str):
 		allow_redirects=True
 	)
 
-	home_page = browser.get('https://kenpom.com/')
+	home_page = browser.get('https://kenpom.com/', timeout=(15, 60))
 	if 'Manage Account' not in home_page.text:
 		raise Exception('Logging in failed - check your credentials')
 
@@ -55,7 +55,9 @@ def get_html(browser: CloudScraper, url: str):
 	Raises:
 		Exception if get request gets a non-200 response code.
 	"""	
-	response = browser.get(url)
+	# Without a timeout a stalled connection hangs the whole ETL forever; with one, it raises and
+	# callers (e.g. functionRetrier) can retry. (connect seconds, read seconds)
+	response = browser.get(url, timeout=(15, 60))
 	if response.status_code != 200:
 		raise Exception(f'Failed to retrieve {url} (status code: {response.status_code})')
 	return response.content

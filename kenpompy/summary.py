@@ -11,6 +11,81 @@ from bs4 import BeautifulSoup
 from typing import Optional
 from .utils import get_html
 
+# Header labels on summary.php -> the column-name prefixes kenpompy has always used, so the
+# database columns and API queries keep working ("Off. Efficiency-Adj.Rank" etc.).
+_EFF_GROUPS = {
+	'Off. Rating': 'Off. Efficiency',
+	'Def. Rating': 'Def. Efficiency',
+	'Tempo': 'Tempo',
+	'Avg. Poss Length': 'Avg. Poss Length',
+}
+_EFF_SUBGROUPS = {
+	'Adjusted': 'Adj',
+	'Raw': 'Raw',
+	'Off.': 'Offense',
+	'Def.': 'Defense',
+}
+
+
+def _efficiency_column_names(top_row, sub_row) -> Optional[list]:
+	"""
+	Build column names from the two header rows, e.g. Off. Rating > Adjusted (3 cells) ->
+	'Off. Efficiency-Adj', 'Off. Efficiency-Adj.Diff', 'Off. Efficiency-Adj.Rank'.
+	A 2-cell group is (value, rank); a 3-cell group is (value, difference from average, rank).
+	Returns None if the headers aren't the layout this understands.
+	"""
+	def cells(row):
+		return [(c.get_text(strip=True), int(c.get('colspan', 1) or 1)) for c in row.find_all(['th', 'td'])]
+
+	top, sub = cells(top_row), cells(sub_row)
+	if len(sub) < 3 or sub[0][0] != 'Team':
+		return None
+
+	# Expand the top row so each sub-row cell knows its group.
+	top_labels = []
+	for label, span in top:
+		top_labels.extend([label] * span)
+
+	names = ['Team', 'Conference']
+	pos = sum(span for _, span in sub[:2])
+	for label, span in sub[2:]:
+		group = _EFF_GROUPS.get(top_labels[pos] if pos < len(top_labels) else '')
+		subgroup = _EFF_SUBGROUPS.get(label)
+		if group is None or subgroup is None or span not in (2, 3):
+			return None
+		base = f'{group}-{subgroup}'
+		names.extend([base, f'{base}.Diff', f'{base}.Rank'] if span == 3 else [base, f'{base}.Rank'])
+		pos += span
+	return names
+
+
+def _parse_efficiency_by_header(table) -> Optional[pd.DataFrame]:
+	"""Parse summary.php using its header labels instead of fixed positions. None if unrecognized."""
+	# Don't rely on <thead>/<tbody>: browsers add them when rendering, but the raw HTML may not have them.
+	all_rows = table.find_all('tr')
+	header_rows = [tr for tr in all_rows if tr.find('th') and not tr.find('td')]
+	if len(header_rows) < 2:
+		return None
+	names = _efficiency_column_names(header_rows[0], header_rows[1])
+	if names is None:
+		return None
+
+	rows = []
+	for tr in all_rows:
+		values = [td.get_text(strip=True) for td in tr.find_all('td')]
+		# Skip the header rows KenPom repeats through the table, and anything malformed.
+		if len(values) != len(names) or values[0] in ('', 'Team'):
+			continue
+		rows.append(values)
+	if not rows:
+		return None
+
+	eff_df = pd.DataFrame(rows, columns=names)
+	# Remove NCAA tourney seeds for previous seasons.
+	eff_df['Team'] = eff_df['Team'].str.replace(r'\d+', '', regex=True).str.rstrip()
+	return eff_df.reset_index(drop=True)
+
+
 def get_efficiency(browser: CloudScraper, season: Optional[str]=None):
 	"""
 	Scrapes the Efficiency stats table (https://kenpom.com/summary.php) into a dataframe.
@@ -38,6 +113,13 @@ def get_efficiency(browser: CloudScraper, season: Optional[str]=None):
 
 	eff = BeautifulSoup(get_html(browser, url), "html.parser")
 	table = eff.find_all('table')[0]
+
+	# Current layout (2026-27+): columns named from the table's own two header rows.
+	header_df = _parse_efficiency_by_header(table)
+	if header_df is not None:
+		return header_df
+
+	# Older layouts: fixed column positions.
 	eff_df = pd.read_html(StringIO(str(table)))
 
 	# Dataframe tidying.
@@ -51,6 +133,11 @@ def get_efficiency(browser: CloudScraper, season: Optional[str]=None):
 						  'Avg. Poss Length-Defense.Rank', 'Off. Efficiency-Adj', 'Off. Efficiency-Adj.Rank',
 						  'Off. Efficiency-Raw', 'Off. Efficiency-Raw.Rank', 'Def. Efficiency-Adj',
 						  'Def. Efficiency-Adj.Rank', 'Def. Efficiency-Raw', 'Def. Efficiency-Raw.Rank']
+	elif len(eff_df.columns) != 14:
+		# Unknown layout: fail instead of silently putting values under the wrong names.
+		raise ValueError(
+			f'Unrecognized summary.php layout ({len(eff_df.columns)} columns); '
+			f'update _parse_efficiency_by_header / get_efficiency.')
 	else:
 		eff_df = eff_df.iloc[:, 0:14]
 		eff_df.columns = ['Team', 'Conference', 'Tempo-Adj', 'Tempo-Adj.Rank', 'Tempo-Raw', 'Tempo-Raw.Rank',
